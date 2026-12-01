@@ -24,10 +24,14 @@ func mysqlCanLogin(t *testing.T, cfg DBConfig, user, password string) bool {
 	return db.Ping() == nil
 }
 
-// mysqlShowGrants is SHOW GRANTS for user@'%', sorted.
+// mysqlShowGrants is SHOW GRANTS for the user's one account (whatever its host), sorted.
 func mysqlShowGrants(t *testing.T, db *sql.DB, user string) []string {
 	t.Helper()
-	acct, _ := mysqlAccount(user, "%")
+	hosts, err := mysqlUserHosts(db, user)
+	if err != nil || len(hosts) != 1 {
+		t.Fatalf("%s: hosts %v, %v (want exactly one account)", user, hosts, err)
+	}
+	acct, _ := mysqlAccount(user, hosts[0])
 	grants, err := queryStrings(db, "SHOW GRANTS FOR "+acct)
 	if err != nil {
 		t.Fatalf("SHOW GRANTS FOR %s: %v", acct, err)
@@ -38,7 +42,8 @@ func mysqlShowGrants(t *testing.T, db *sql.DB, user string) []string {
 
 func mysqlDropUsers(db *sql.DB, users ...string) {
 	for _, u := range users {
-		for _, h := range []string{"%", "localhost"} {
+		hosts, _ := mysqlUserHosts(db, u)
+		for _, h := range hosts {
 			acct, _ := mysqlAccount(u, h)
 			db.Exec("DROP USER IF EXISTS " + acct)
 		}
@@ -211,17 +216,20 @@ func TestMySQLConsoleRole(t *testing.T) {
 		t.Fatalf("create: %v", res["create"])
 	}
 	esc := strings.ReplaceAll(dbName, "_", `\_`)
+	// AuthNull's own accounts live at the proxy's address -- here, where the test connects from --
+	// so nothing else can log in as them (mysqlProxyHost).
+	ph := mysqlTestProxyHost(t, admin)
 	want := []string{
-		"GRANT EXECUTE ON PROCEDURE `" + dbName + "`.`agent_it_cr_p` TO `agent_it_cr`@`%`",
-		"GRANT SELECT, INSERT ON `" + dbName + "`.`agent_it_cr_t` TO `agent_it_cr`@`%`",
-		"GRANT SELECT, SHOW VIEW ON `" + esc + "`.* TO `agent_it_cr`@`%`",
-		"GRANT USAGE ON *.* TO `agent_it_cr`@`%`",
+		"GRANT EXECUTE ON PROCEDURE `" + dbName + "`.`agent_it_cr_p` TO `agent_it_cr`@`" + ph + "`",
+		"GRANT SELECT, INSERT ON `" + dbName + "`.`agent_it_cr_t` TO `agent_it_cr`@`" + ph + "`",
+		"GRANT SELECT, SHOW VIEW ON `" + esc + "`.* TO `agent_it_cr`@`" + ph + "`",
+		"GRANT USAGE ON *.* TO `agent_it_cr`@`" + ph + "`",
 	}
 	if got := mysqlShowGrants(t, admin, user); !reflect.DeepEqual(got, want) {
 		t.Fatalf("grants after create:\n got %q\nwant %q", got, want)
 	}
 	var attr string
-	admin.QueryRow("SELECT ATTRIBUTE FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'", user).Scan(&attr)
+	admin.QueryRow("SELECT ATTRIBUTE FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = ?", user, ph).Scan(&attr)
 	if !strings.Contains(attr, `"authnull": "console"`) {
 		t.Errorf("attribute %q", attr)
 	}
@@ -242,8 +250,8 @@ func TestMySQLConsoleRole(t *testing.T) {
 		t.Fatalf("narrow: %v", res["narrow"])
 	}
 	want = []string{
-		"GRANT SELECT ON `" + dbName + "`.`agent_it_cr_other` TO `agent_it_cr`@`%`",
-		"GRANT USAGE ON *.* TO `agent_it_cr`@`%`",
+		"GRANT SELECT ON `" + dbName + "`.`agent_it_cr_other` TO `agent_it_cr`@`" + ph + "`",
+		"GRANT USAGE ON *.* TO `agent_it_cr`@`" + ph + "`",
 	}
 	if got := mysqlShowGrants(t, admin, user); !reflect.DeepEqual(got, want) {
 		t.Fatalf("grants after narrowing:\n got %q\nwant %q", got, want)
@@ -345,20 +353,21 @@ func TestMySQLPolicyRole(t *testing.T) {
 		t.Errorf("misnamed: %v", r)
 	}
 	esc := strings.ReplaceAll(dbName, "_", `\_`)
+	ph := mysqlTestProxyHost(t, admin)
 	if got, want := mysqlShowGrants(t, admin, tableRole), []string{
-		"GRANT SELECT ON `" + dbName + "`.`agent_it_pr_t` TO `" + tableRole + "`@`%`",
-		"GRANT USAGE ON *.* TO `" + tableRole + "`@`%`",
+		"GRANT SELECT ON `" + dbName + "`.`agent_it_pr_t` TO `" + tableRole + "`@`" + ph + "`",
+		"GRANT USAGE ON *.* TO `" + tableRole + "`@`" + ph + "`",
 	}; !reflect.DeepEqual(got, want) {
 		t.Errorf("table policy grants:\n got %q\nwant %q", got, want)
 	}
 	if got, want := mysqlShowGrants(t, admin, dbRole), []string{
-		"GRANT INSERT, UPDATE, DELETE, DROP ON `" + esc + "`.* TO `" + dbRole + "`@`%`",
-		"GRANT USAGE ON *.* TO `" + dbRole + "`@`%`",
+		"GRANT INSERT, UPDATE, DELETE, DROP ON `" + esc + "`.* TO `" + dbRole + "`@`" + ph + "`",
+		"GRANT USAGE ON *.* TO `" + dbRole + "`@`" + ph + "`",
 	}; !reflect.DeepEqual(got, want) {
 		t.Errorf("database policy grants:\n got %q\nwant %q", got, want)
 	}
 	var attr string
-	admin.QueryRow("SELECT ATTRIBUTE FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'", tableRole).Scan(&attr)
+	admin.QueryRow("SELECT ATTRIBUTE FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = ?", tableRole, ph).Scan(&attr)
 	if !strings.Contains(attr, `"authnull": "policy"`) {
 		t.Errorf("attribute %q", attr)
 	}
@@ -451,4 +460,16 @@ func TestMySQLScheduledRotation(t *testing.T) {
 	if fp.users["agent_it_pgside"].Password != "p" {
 		t.Error("the sweep touched a row of another target")
 	}
+}
+
+// mysqlTestProxyHost is the host the test's connection comes from as the server sees it: where
+// AuthNull's own accounts are created in these tests, as the agent beside ProxySQL creates them
+// at the proxy's.
+func mysqlTestProxyHost(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	h, err := mysqlProxyHost(db)
+	if err != nil || h == "" || h == "%" {
+		t.Fatalf("proxy host %q: %v", h, err)
+	}
+	return h
 }
