@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
-	"sync"
 
 	_ "github.com/go-sql-driver/mysql" // MySQL targets
 	_ "github.com/lib/pq"              // Import PostgreSQL driver
@@ -70,8 +69,6 @@ func isSystemDatabase(dbName, dbType string) bool {
 	return false
 }
 
-var mysqlDirectAccessNote sync.Once
-
 // FetchDatabaseDetails fetches the database names, statuses, and table privileges
 // skipping system databases
 func FetchDatabaseDetails(db *sql.DB, config DBConfig) error {
@@ -82,13 +79,11 @@ func FetchDatabaseDetails(db *sql.DB, config DBConfig) error {
 		return err
 	}
 
-	// Can anything but the proxy log in as a managed role? Once per sync: pg_hba.conf is per server.
-	// pg_hba.conf is PostgreSQL's: a MySQL target has no such check (yet), and reports none.
+	// Can anything but the proxy log in as a managed role? Once per sync, per server: pg_hba.conf
+	// for PostgreSQL (directaccess.go), the accounts' host rows for MySQL (mysql_lockdown.go).
 	var directAccess *DirectAccessReport
 	if isMySQL(config) {
-		mysqlDirectAccessNote.Do(func() {
-			log.Printf("Direct-access check skipped for MySQL targets: it reads pg_hba.conf and is PostgreSQL-only")
-		})
+		directAccess = CheckMySQLDirectAccessForHost(db, config)
 	} else {
 		directAccess = CheckDirectAccessForHost(db, config, databases)
 	}

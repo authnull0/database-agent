@@ -19,8 +19,9 @@ import (
 // A MySQL account is user@host; the agent manages the user name. A password is set on every host
 // row of that name (rotate_password, the sweep): ProxySQL logs in as the name, and a customer's
 // account with both 'app'@'%' and 'app'@'localhost' must not keep a password the vault no longer
-// has on one of them. The accounts the agent creates -- console users and policy users -- are
-// 'name'@'%' only, marked with a user attribute:
+// has on one of them. The accounts the agent creates -- console users and policy users -- have one
+// host row, the proxy's address (mysql_lockdown.go; older ones at '%' are moved there), and are
+// marked with a user attribute:
 //
 //	console users  ATTRIBUTE '{"authnull":"console"}'   (consolerole.go's consoleRoleMark)
 //	policy users   ATTRIBUTE '{"authnull":"policy"}'    (an_..., backendrole.go)
@@ -65,18 +66,18 @@ func mysqlUserHosts(db *sql.DB, user string) ([]string, error) {
 	return queryStrings(db, "SELECT Host FROM mysql.user WHERE User = ? ORDER BY Host", user)
 }
 
-// mysqlUserState: does an account named user exist, and does it carry the agent's mark -- 'user'@'%'
-// alone, with the attribute {"authnull": mark}?
+// mysqlUserState: does an account named user exist, and does it carry the agent's mark -- one host
+// row (the proxy's, or '%' from before accounts were pinned), with the attribute {"authnull": mark}?
 func mysqlUserState(db *sql.DB, user, mark string) (exists, ours bool, err error) {
 	hosts, err := mysqlUserHosts(db, user)
 	if err != nil || len(hosts) == 0 {
 		return false, false, err
 	}
-	if len(hosts) != 1 || hosts[0] != "%" {
+	if len(hosts) != 1 {
 		return true, false, nil
 	}
 	var attr sql.NullString
-	err = db.QueryRow("SELECT ATTRIBUTE FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'", user).Scan(&attr)
+	err = db.QueryRow("SELECT ATTRIBUTE FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = ?", user, hosts[0]).Scan(&attr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, false, nil
 	}
@@ -118,9 +119,22 @@ func mysqlSetPassword(db *sql.DB, user, password string) error {
 	return nil
 }
 
-// mysqlCreateMarkedUser creates 'user'@'%' with password and the agent's mark.
+// mysqlOwnHost is the host AuthNull's own accounts get: the proxy's address (mysql_lockdown.go).
+func mysqlOwnHost(db *sql.DB) (string, error) {
+	h, err := mysqlProxyHost(db)
+	if err != nil {
+		return "", fmt.Errorf("the proxy's address: %w", err)
+	}
+	return h, nil
+}
+
+// mysqlCreateMarkedUser creates 'user'@<the proxy's address> with password and the agent's mark.
 func mysqlCreateMarkedUser(db *sql.DB, user, password, mark string) error {
-	acct, err := mysqlAccount(user, "%")
+	host, err := mysqlOwnHost(db)
+	if err != nil {
+		return err
+	}
+	acct, err := mysqlAccount(user, host)
 	if err != nil {
 		return err
 	}
@@ -140,6 +154,39 @@ func mysqlCreateMarkedUser(db *sql.DB, user, password, mark string) error {
 		return fmt.Errorf("creating user: %v", strings.ReplaceAll(err.Error(), password, "[redacted]"))
 	}
 	return nil
+}
+
+// mysqlPinOwnUser returns the host of AuthNull's own account user (one host row), moving it from
+// '%' to the proxy's address first when it was made before accounts were pinned. RENAME USER keeps
+// its grants and password.
+func mysqlPinOwnUser(db *sql.DB, user string) (string, error) {
+	hosts, err := mysqlUserHosts(db, user)
+	if err != nil {
+		return "", err
+	}
+	if len(hosts) != 1 {
+		return "", fmt.Errorf("user %q has %d accounts, not one", user, len(hosts))
+	}
+	if hosts[0] != "%" {
+		return hosts[0], nil
+	}
+	host, err := mysqlOwnHost(db)
+	if err != nil || host == "%" {
+		return "%", err
+	}
+	from, err := mysqlAccount(user, "%")
+	if err != nil {
+		return "", err
+	}
+	to, err := mysqlAccount(user, host)
+	if err != nil {
+		return "", err
+	}
+	if _, err := db.Exec("RENAME USER " + from + " TO " + to); err != nil {
+		return "", fmt.Errorf("moving %s to the proxy's address: %w", from, err)
+	}
+	log.Printf("MySQL account %s moved to %s: only the proxy can log in as it", from, to)
+	return host, nil
 }
 
 // --- console users (apply_role / drop_role) ---
@@ -435,15 +482,19 @@ func mysqlHeldGrants(db *sql.DB, user, host, database string) (mysqlGrants, []my
 	return held, cols, nil
 }
 
-// syncMySQLGrants makes user@'%”s grants in one database exactly d's (nothing, for a database in
+// syncMySQLGrants makes the user's grants in one database exactly d's (nothing, for a database in
 // revokeDatabases). MySQL's GRANT and REVOKE commit as they go, so there is no transaction: a
 // failure part way is reported, and the next apply of the same job finishes the change.
 func syncMySQLGrants(db *sql.DB, user, database string, d roleDBGrants) error {
-	acct, err := mysqlAccount(user, "%")
+	host, err := mysqlPinOwnUser(db, user)
 	if err != nil {
 		return err
 	}
-	held, cols, err := mysqlHeldGrants(db, user, "%", database)
+	acct, err := mysqlAccount(user, host)
+	if err != nil {
+		return err
+	}
+	held, cols, err := mysqlHeldGrants(db, user, host, database)
 	if err != nil {
 		return err
 	}
@@ -455,7 +506,7 @@ func syncMySQLGrants(db *sql.DB, user, database string, d roleDBGrants) error {
 	return nil
 }
 
-// applyMySQLConsoleUser is applyConsoleRole for a MySQL target: the account 'user'@'%' is created if
+// applyMySQLConsoleUser is applyConsoleRole for a MySQL target: the account 'user'@<the proxy's address> is created if
 // missing (with password and the console mark), its grants in every named database become exactly
 // p's, those in p.RevokeDatabases are revoked, and -- when it has a new password -- ProxySQL gets it.
 // MySQL has no VALID UNTIL: the backend drops an expired console user, so validUntil is only logged.
@@ -527,7 +578,11 @@ func dropMySQLUser(server *sql.DB, proxy proxyUsers, user string, state func() (
 		return fmt.Errorf("user %q exists and %s; refusing to drop it", user, notOurs)
 	}
 	if exists {
-		acct, err := mysqlAccount(user, "%")
+		hosts, err := mysqlUserHosts(server, user)
+		if err != nil || len(hosts) != 1 {
+			return fmt.Errorf("looking up user: %d accounts, %v", len(hosts), err)
+		}
+		acct, err := mysqlAccount(user, hosts[0])
 		if err != nil {
 			return err
 		}
@@ -594,7 +649,7 @@ func mysqlPolicyTable(database, table string) (string, error) {
 }
 
 // provisionMySQLPolicyUser is ProvisionBackendRole for a MySQL target: the restricted user for a
-// policy, 'an_...'@'%' with the policy mark, holding the policy's privileges on its tables (or on
+// policy, 'an_...'@<the proxy's address> with the policy mark, holding the policy's privileges on its tables (or on
 // the database when it names none), registered in mysql_users afterwards -- a user ProxySQL can find
 // is always a complete one. Returns the name, or "" when the policy gets no restricted user.
 func provisionMySQLPolicyUser(server *sql.DB, proxy proxyUsers, host, database, sourceRole string, privileges, tables []string,
@@ -656,7 +711,11 @@ func provisionMySQLPolicyUser(server *sql.DB, proxy proxyUsers, host, database, 
 		}
 	}
 
-	acct, err := mysqlAccount(name, "%")
+	acctHost, err := mysqlPinOwnUser(server, name)
+	if err != nil {
+		return "", err
+	}
+	acct, err := mysqlAccount(name, acctHost)
 	if err != nil {
 		return "", err
 	}
