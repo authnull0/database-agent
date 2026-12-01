@@ -8,6 +8,7 @@ import (
 	"net"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +55,20 @@ type DirectAccessReport struct {
 	Status    string    `json:"status"`
 	Detail    string    `json:"detail"`
 	CheckedAt time.Time `json:"checkedAt"`
+	// Server ("host:port") and Engine name the database server checked: the backend keeps one
+	// report per server, so an agent serving several does not have one replace another.
+	Server string `json:"server,omitempty"`
+	Engine string `json:"engine,omitempty"`
+}
+
+// forServer names the server rep was checked on.
+func forServer(rep *DirectAccessReport, config DBConfig) *DirectAccessReport {
+	if rep == nil {
+		return nil
+	}
+	rep.Server = config.Host + ":" + strconv.Itoa(targetPort(config))
+	rep.Engine = Engine(config.DBType)
+	return rep
 }
 
 // hbaRule is one row of pg_hba_file_rules.

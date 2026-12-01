@@ -87,6 +87,7 @@ func FetchDatabaseDetails(db *sql.DB, config DBConfig) error {
 	} else {
 		directAccess = CheckDirectAccessForHost(db, config, databases)
 	}
+	directAccess = forServer(directAccess, config)
 
 	for _, dbName := range databases {
 		logDebugf("Processing database: %s", dbName)
