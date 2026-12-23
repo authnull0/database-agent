@@ -137,6 +137,22 @@ func ProcessVaultJobs(pg *sql.DB, proxy proxyUsers, hg hostgroups, config DBConf
 	}
 	applied := 0
 	for _, j := range claimed.Jobs {
+		// A permission check only reads, and answers with a report (permcheck.go).
+		if j.Kind == "check_permissions" {
+			result := map[string]any{"jobId": j.ID, "ok": true}
+			rep, err := checkPermissions(pg, config, j.Payload)
+			if err != nil {
+				result["ok"], result["error"] = false, err.Error()
+				log.Printf("Permission check %s failed: %v", j.ID, err)
+			} else {
+				result["report"] = rep
+				log.Printf("Permission check %s: %d finding(s)", j.ID, len(rep.Findings))
+			}
+			if err := postJSON(api, "/api/v1/databaseService/agent/jobs/result", result, nil); err != nil {
+				log.Printf("Reporting permission check %s: %v", j.ID, err)
+			}
+			continue
+		}
 		ok, warn, err := runVaultJob(api, pg, proxy, hg, config, j, now)
 		result := map[string]any{"jobId": j.ID, "ok": ok}
 		switch {
