@@ -115,7 +115,8 @@ func checkPermissions(pg *sql.DB, cfg DBConfig, payload json.RawMessage) (permRe
 			SQL:     []string{"ALTER ROLE " + login + " CREATEROLE;"}})
 	}
 
-	// The roles AuthNull manages.
+	// The roles AuthNull manages. Those the server lacks are one finding, listing them.
+	var gone []string
 	for _, role := range p.Roles {
 		rep.Checked.Roles++
 		var super, admin bool
@@ -124,8 +125,7 @@ func checkPermissions(pg *sql.DB, cfg DBConfig, payload json.RawMessage) (permRe
 			FROM pg_roles r WHERE r.rolname = $1`, role).Scan(&super, &admin)
 		switch {
 		case err == sql.ErrNoRows:
-			add(permFinding{Level: "warning", Area: "role", Object: role,
-				Message: fmt.Sprintf("AuthNull manages the role %s, but it does not exist on this server. Create it, or remove it from AuthNull.", role)})
+			gone = append(gone, role)
 		case err != nil:
 			return rep, err
 		case super:
@@ -136,6 +136,12 @@ func checkPermissions(pg *sql.DB, cfg DBConfig, payload json.RawMessage) (permRe
 				Message: fmt.Sprintf("On PostgreSQL 16 and later the agent needs ADMIN OPTION on %s to manage its password. Make sure nothing still logs in with its current password first: AuthNull will replace it.", role),
 				SQL:     []string{"GRANT " + qid(role) + " TO " + login + " WITH ADMIN OPTION;"}})
 		}
+	}
+
+	if len(gone) > 0 {
+		add(permFinding{Level: "warning", Area: "role", Object: strings.Join(gone, ", "),
+			Message: fmt.Sprintf("AuthNull manages %d role%s that do%s not exist on this server. Create them, or stop managing them in AuthNull (Database -> Users, Manage password off).",
+				len(gone), plural(len(gone)), map[bool]string{true: "es", false: ""}[len(gone) == 1])})
 	}
 
 	// Each database.
@@ -176,23 +182,34 @@ func checkPermissions(pg *sql.DB, cfg DBConfig, payload json.RawMessage) (permRe
 // checkDatabase reports a database's schemas and tables the login cannot manage.
 func checkDatabase(c *sql.DB, name, login string, rep *permReport) error {
 	const user = `n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'`
-	rows, err := c.Query(`SELECT n.nspname FROM pg_namespace n WHERE ` + user + `
+	// A schema everyone may already use (PUBLIC has USAGE, as public before PostgreSQL 15) blocks
+	// nothing today without the grant option: a warning. Otherwise roles AuthNull makes cannot use it.
+	rows, err := c.Query(`SELECT n.nspname, has_schema_privilege('public', n.oid, 'USAGE') FROM pg_namespace n WHERE ` + user + `
 		AND EXISTS (SELECT 1 FROM pg_class t WHERE t.relnamespace = n.oid AND t.relkind IN ('r', 'p', 'v', 'm'))
 		AND NOT has_schema_privilege(current_user, n.oid, 'USAGE WITH GRANT OPTION') ORDER BY 1`)
 	if err != nil {
 		return err
 	}
-	var schemas []string
+	type schemaGap struct {
+		name   string
+		public bool
+	}
+	var schemas []schemaGap
 	for rows.Next() {
-		var s string
-		rows.Scan(&s)
-		schemas = append(schemas, s)
+		var g schemaGap
+		rows.Scan(&g.name, &g.public)
+		schemas = append(schemas, g)
 	}
 	rows.Close()
-	for _, s := range schemas {
-		rep.Findings = append(rep.Findings, permFinding{Level: "error", Area: "schema", Database: name, Object: s,
-			Message: fmt.Sprintf("The agent cannot grant use of schema %s in %s. Run this in that database.", s, name),
-			SQL:     []string{"GRANT USAGE ON SCHEMA " + qid(s) + " TO " + login + " WITH GRANT OPTION;"}})
+	for _, g := range schemas {
+		f := permFinding{Level: "error", Area: "schema", Database: name, Object: g.name,
+			Message: fmt.Sprintf("The agent cannot grant use of schema %s in %s, so roles AuthNull makes cannot reach its tables. Run this in that database.", g.name, name),
+			SQL:     []string{"GRANT USAGE ON SCHEMA " + qid(g.name) + " TO " + login + " WITH GRANT OPTION;"}}
+		if g.public {
+			f.Level = "warning"
+			f.Message = fmt.Sprintf("Everyone may already use schema %s in %s, so this blocks nothing today. The agent cannot grant its use itself, though: if that public access is removed later, roles AuthNull makes lose it. Run this in that database.", g.name, name)
+		}
+		rep.Findings = append(rep.Findings, f)
 	}
 
 	rows, err = c.Query(`SELECT n.nspname, t.relname, pg_get_userbyid(t.relowner),
@@ -248,4 +265,11 @@ func checkDatabase(c *sql.DB, name, login string, rep *permReport) error {
 			}})
 	}
 	return nil
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
 }
